@@ -21,7 +21,7 @@ const FIELDS = [
 export const TopicChecker: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [source, setSource] = useState<'internal' | 'google'>('internal');
-  const [selectedField, setSelectedField] = useState('Tất cả lĩnh vực');
+  const [selectedField, setSelectedField] = useState(FIELDS[0]);
   const [results, setResults] = useState<Topic[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   // --- THÊM STATE MỚI ---
@@ -63,24 +63,37 @@ export const TopicChecker: React.FC = () => {
               const parsed = JSON.parse(jsonMatch[1]);
               const table = parsed?.table;
               if (table && Array.isArray(table.rows)) {
-                const cols = (table.cols || []).map((c: any) => c?.label || '');
+                const colLabels = (table.cols || []).map((c: any) => String(c?.label || '').trim().toUpperCase());
+                const findCol = (names: string[], fallbackIdx: number) => {
+                  const found = colLabels.findIndex((label: string) => names.includes(label));
+                  return found >= 0 ? found : fallbackIdx;
+                };
+                const mshvIdx = findCol(['MSHV', 'MA_HV', 'MAHV'], 0);
+                const nameIdx = findCol(['TENDETAI', 'TEN_DE_TAI', 'TEN DE TAI'], 1);
+                const dateIdx = findCol(['NGAYBAOVE', 'NGAY_BV', 'NGAY BAO VE'], 2);
+                const diemIdx = findCol(['DIEM_BV', 'DIEM', 'DIEMBAOVE'], 3);
+                const fieldIdx = findCol(['LINHVUC', 'LINH_VUC', 'LINH VUC'], 4);
+
                 const mapped: Topic[] = table.rows.map((r: any, index: number) => {
                   const cells = r.c || [];
-                  const nameVal = cells[0]?.v || cells[1]?.v || '';
-                  const mshvVal = cells[1]?.v || cells[2]?.v || '';
-                  const diemVal = cells[3]?.v ? parseFloat(cells[3].v) : null;
-                  const dateVal = cells[4]?.f || cells[4]?.v || null;
-                  const fieldVal = cells[5]?.v || 'Chưa phân loại';
+                  const mshvVal = cells[mshvIdx]?.v ?? '';
+                  const nameVal = cells[nameIdx]?.v ?? '';
+                  const dateCell = cells[dateIdx];
+                  const dateVal = dateCell?.f || dateCell?.v || null;
+                  const rawDiem = cells[diemIdx]?.v;
+                  const parsedDiem = rawDiem !== null && rawDiem !== undefined && rawDiem !== '' ? parseFloat(String(rawDiem)) : NaN;
+                  const diemVal = Number.isNaN(parsedDiem) ? null : parsedDiem;
+                  const fieldVal = cells[fieldIdx]?.v || 'Chưa phân loại';
                   return {
                     id: index + 1,
-                    name: String(nameVal || ''),
-                    author: String(mshvVal || ''),
+                    name: String(nameVal || '').normalize('NFC').trim(),
+                    author: String(mshvVal || '').trim(),
                     score: diemVal,
-                    date: dateVal,
+                    date: dateVal ? String(dateVal) : null,
                     status: dateVal ? 'Đã bảo vệ' : 'Đang thực hiện',
-                    field: String(fieldVal)
+                    field: String(fieldVal).normalize('NFC').trim()
                   };
-                }).filter((t: Topic) => t.name.trim().length > 0);
+                }).filter((t: Topic) => t.name.length > 0);
 
                 if (mapped.length > 0) {
                   setTopics(mapped);
@@ -137,9 +150,11 @@ export const TopicChecker: React.FC = () => {
   useEffect(() => {
     if (source === 'internal') {
       if (searchTerm.trim()) {
+        const normalizedQuery = searchTerm.trim().normalize('NFC').toLowerCase();
+        const normalizedSelectedField = selectedField.normalize('NFC');
         const filtered = topics.filter(t =>
-          t.name.toLowerCase().includes(searchTerm.toLowerCase()) &&
-          (selectedField === 'Tất cả lĩnh vực' || t.field === selectedField)
+          t.name.normalize('NFC').toLowerCase().includes(normalizedQuery) &&
+          (selectedField === FIELDS[0] || t.field.normalize('NFC') === normalizedSelectedField)
         );
         setResults(filtered);
         setHasSearched(true);

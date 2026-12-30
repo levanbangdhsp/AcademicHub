@@ -403,14 +403,26 @@ export const ThesisBuilder: React.FC<ThesisBuilderProps> = ({ initialProjects = 
             const parsed = JSON.parse(jsonMatch[1]);
             const table = parsed?.table;
             if (table && Array.isArray(table.rows)) {
+              const colLabels = (table.cols || []).map((c: any) => String(c?.label || '').trim().toUpperCase());
+              const findCol = (names: string[], fallbackIdx: number) => {
+                const found = colLabels.findIndex((label: string) => names.includes(label));
+                return found >= 0 ? found : fallbackIdx;
+              };
+              const mshvIdx = findCol(['MSHV', 'MA_HV', 'MAHV'], 0);
+              const nameIdx = findCol(['TENDETAI', 'TEN_DE_TAI', 'TEN DE TAI'], 1);
+              const dateIdx = findCol(['NGAYBAOVE', 'NGAY_BV', 'NGAY BAO VE'], 2);
+              const diemIdx = findCol(['DIEM_BV', 'DIEM', 'DIEMBAOVE'], 3);
+              const fieldIdx = findCol(['LINHVUC', 'LINH_VUC', 'LINH VUC'], 4);
+
               sheetDataRows = table.rows.map((r: any) => {
                 const cells = r.c || [];
+                const dateCell = cells[dateIdx];
                 return {
-                  tendetai: cells[0]?.v || cells[1]?.v || '',
-                  mshv: cells[1]?.v || cells[2]?.v || '',
-                  diem: cells[3]?.v,
-                  ngay: cells[4]?.f || cells[4]?.v,
-                  linhvuc: cells[5]?.v
+                  mshv: cells[mshvIdx]?.v ?? '',
+                  tendetai: cells[nameIdx]?.v ?? '',
+                  ngay: dateCell?.f || dateCell?.v || null,
+                  diem: cells[diemIdx]?.v,
+                  linhvuc: cells[fieldIdx]?.v
                 };
               });
             }
@@ -420,13 +432,22 @@ export const ThesisBuilder: React.FC<ThesisBuilderProps> = ({ initialProjects = 
 
       const duplicates: Topic[] = [];
       if (sheetDataRows.length > 0) {
-          const inputLower = selectedTopic.toLowerCase();
+          const inputLower = selectedTopic.trim().normalize('NFC').toLowerCase();
           sheetDataRows.forEach((row: any, idx: number) => {
               if (row.tendetai) {
-                  const dbTopic = String(row.tendetai);
+                  const dbTopic = String(row.tendetai).normalize('NFC').trim();
                   const dbTopicLower = dbTopic.toLowerCase();
-                  if (dbTopicLower.includes(inputLower) || inputLower.includes(dbTopicLower)) {
-                      duplicates.push({ id: idx, name: dbTopic, author: row.mshv || 'Chưa rõ', score: row.diem ? parseFloat(row.diem) : null, date: row.ngay || null, status: 'Đã bảo vệ', field: row.linhvuc || 'Chưa phân loại' });
+                  if (dbTopic && (dbTopicLower.includes(inputLower) || inputLower.includes(dbTopicLower))) {
+                      const parsedDiem = row.diem !== null && row.diem !== undefined && row.diem !== '' ? parseFloat(String(row.diem)) : NaN;
+                      duplicates.push({
+                        id: idx,
+                        name: dbTopic,
+                        author: row.mshv ? String(row.mshv).trim() : 'Chưa rõ',
+                        score: Number.isNaN(parsedDiem) ? null : parsedDiem,
+                        date: row.ngay ? String(row.ngay) : null,
+                        status: row.ngay ? 'Đã bảo vệ' : 'Đang thực hiện',
+                        field: row.linhvuc ? String(row.linhvuc).normalize('NFC').trim() : 'Chưa phân loại'
+                      });
                   }
               }
           });
