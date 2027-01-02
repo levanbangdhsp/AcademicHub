@@ -27,16 +27,26 @@ export const TopicChecker: React.FC = () => {
   // --- THÊM STATE MỚI ---
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [trendAnalysis, setTrendAnalysis] = useState<any>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
 
   const handleAnalyzeTrends = async () => {
     if (!searchTerm.trim()) return;
     setIsAnalyzing(true);
     setTrendAnalysis(null);
+    setAnalysisError(null);
     try {
       const data = await analyzeTopicTrends(searchTerm);
       setTrendAnalysis(data);
-    } catch (e) {
+    } catch (e: any) {
       console.error("Lỗi khi phân tích xu hướng:", e);
+      const rawMsg = String(e?.message || '');
+      if (rawMsg.includes('429') || rawMsg.includes('quota') || rawMsg.includes('RESOURCE_EXHAUSTED')) {
+        setAnalysisError('Đã vượt giới hạn hạn mức (quota) hiện tại của API tìm kiếm Gemini (lỗi 429). Vui lòng thử lại sau hoặc kiểm tra/chọn API key có bật thanh toán trong Settings > Secrets.');
+      } else if (rawMsg.includes('403') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('API_KEY_INVALID')) {
+        setAnalysisError('API key chưa hợp lệ hoặc chưa đủ quyền. Vui lòng kiểm tra lại trong Settings > Secrets.');
+      } else {
+        setAnalysisError(rawMsg || "Không thể phân tích xu hướng lúc này. Vui lòng thử lại sau.");
+      }
     } finally {
       setIsAnalyzing(false);
     }
@@ -177,6 +187,7 @@ export const TopicChecker: React.FC = () => {
     setSearchTerm('');
     setResults([]);
     setTrendAnalysis(null); // <--- THÊM DÒNG NÀY (Để xóa bảng phân tích AI khi làm lại)
+    setAnalysisError(null);
     setHasSearched(false);
   };
 
@@ -272,12 +283,29 @@ export const TopicChecker: React.FC = () => {
         </div>
         {/* --- KẾT THÚC ĐOẠN CODE MỚI --- */}
 
+        {/* --- THÔNG BÁO LỖI PHÂN TÍCH AI --- */}
+        {analysisError && (
+          <div className="bg-red-50 border border-red-200 text-red-700 p-4 rounded-xl mb-6 flex items-start gap-3 animate-fade-in">
+            <AlertCircle size={20} className="shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <p className="font-semibold">Không thể phân tích xu hướng</p>
+              <p className="mt-1">{analysisError}</p>
+            </div>
+          </div>
+        )}
+
         {/* --- PHẦN HIỂN THỊ KẾT QUẢ PHÂN TÍCH TREND --- */}
         {trendAnalysis && (
           <div className="animate-fade-in mb-8">
-            <h3 className="text-xl font-bold text-gray-800 mb-4 flex items-center justify-center">
+            <h3 className="text-xl font-bold text-gray-800 mb-3 flex items-center justify-center">
               <TrendingUp className="mr-2 text-purple-600"/> Phân tích Xu hướng Nghiên cứu (AI Insight)
             </h3>
+
+            {trendAnalysis.usedWebSearch === false && (
+              <div className="mb-4 bg-blue-50 border border-blue-200 text-blue-800 px-4 py-2.5 rounded-xl text-xs text-center">
+                Đang phân tích bằng <strong>tri thức học thuật sẵn có của AI</strong> (do hạn mức tìm kiếm web trực tiếp tạm hết). Cụ có thể bấm <strong>“Tìm trên Google”</strong> để xem thêm các bài báo mới nhất trên Google Scholar.
+              </div>
+            )}
             
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {/* CỘT VIỆT NAM */}
@@ -352,6 +380,26 @@ export const TopicChecker: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {Array.isArray(trendAnalysis.sources) && trendAnalysis.sources.length > 0 && (
+              <div className="mt-4 bg-gray-50 border border-gray-200 rounded-xl p-4">
+                <p className="text-xs font-bold text-gray-500 uppercase mb-2">Nguồn tham khảo từ web</p>
+                <div className="flex flex-wrap gap-2">
+                  {trendAnalysis.sources.slice(0, 8).map((src: { url: string; title?: string }, idx: number) => (
+                    <a
+                      key={`${src.url}-${idx}`}
+                      href={src.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs text-blue-700 bg-white border border-blue-100 hover:bg-blue-50 px-3 py-1.5 rounded-lg transition truncate max-w-xs"
+                      title={src.title || src.url}
+                    >
+                      {src.title || src.url}
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

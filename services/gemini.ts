@@ -1,29 +1,86 @@
-
-import { GoogleGenAI, Type } from "@google/genai";
 import { TopicAnalysis } from '../types';
 
-// Ensure API Key is available
-const apiKey = 
-  process.env.GEMINI_API_KEY || 
-  process.env.API_KEY || 
-  process.env.VITE_GEMINI_API_KEY || 
-  (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GEMINI_API_KEY) ||
-  (typeof window !== 'undefined' && (window as any).__GEMINI_API_KEY__) || 
-  '';
-const ai = new GoogleGenAI(apiKey ? { apiKey } : {});
+// Local JSON Schema type constants matching server-side Interactions API
+const Type = {
+  OBJECT: "object",
+  ARRAY: "array",
+  STRING: "string",
+  NUMBER: "number",
+  INTEGER: "integer",
+  BOOLEAN: "boolean",
+} as const;
 
-// Helper: Retry mechanism for API calls (Handle 429 Rate Limits)
-const generateWithRetry = async (options: any, retries = 2) => {
+interface ServerGeminiResponse {
+  text: string;
+  sources: Array<{ url: string; title?: string }>;
+  usedWebSearch?: boolean;
+  fallbackReason?: string;
+  candidates: Array<{
+    groundingMetadata: {
+      groundingChunks: Array<{ web: { uri: string; title?: string } }>;
+    };
+  }>;
+}
+
+const callServerGemini = async (options: {
+  model?: string;
+  contents: any;
+  config?: any;
+  generation_config?: any;
+  fallback_response_format?: any;
+  fallback_system_instruction?: string;
+}): Promise<ServerGeminiResponse> => {
+  const res = await fetch('/api/gemini/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'gemini-helium',
+      contents: options.contents,
+      config: options.config,
+      generation_config: options.generation_config,
+      fallback_response_format: options.fallback_response_format,
+      fallback_system_instruction: options.fallback_system_instruction,
+    }),
+  });
+
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || payload?.success === false) {
+    throw new Error(payload?.error || `Gemini server error (${res.status})`);
+  }
+
+  const sources: Array<{ url: string; title?: string }> = Array.isArray(payload?.sources)
+    ? payload.sources
+    : [];
+  const groundingChunks = Array.isArray(payload?.groundingChunks)
+    ? payload.groundingChunks
+    : sources.map((s) => ({ web: { uri: s.url, title: s.title || s.url } }));
+
+  return {
+    text: typeof payload?.text === 'string' ? payload.text : '',
+    sources,
+    usedWebSearch: payload?.usedWebSearch,
+    fallbackReason: payload?.fallbackReason,
+    candidates: [{ groundingMetadata: { groundingChunks } }],
+  };
+};
+
+// Helper: Proxy call with retry mechanism for transient 429 rate limits
+const generateWithRetry = async (options: any, retries = 2): Promise<ServerGeminiResponse> => {
   for (let i = 0; i < retries; i++) {
     try {
-      return await ai.models.generateContent(options);
+      return await callServerGemini(options);
     } catch (error: any) {
-      const isRateLimit = error?.status === 429 || error?.code === 429 || error?.message?.includes('429') || error?.message?.includes('quota') || error?.message?.includes('RESOURCE_EXHAUSTED');
-      
-      // If rate limited and not the last retry
+      const msg = String(error?.message || '');
+      const isRateLimit =
+        error?.status === 429 ||
+        error?.code === 429 ||
+        msg.includes('429') ||
+        msg.includes('quota') ||
+        msg.includes('RESOURCE_EXHAUSTED');
+
       if (isRateLimit && i < retries - 1) {
         console.warn(`Quota exceeded (429). Retrying attempt ${i + 1}/${retries} in ${(i + 1) * 1.5}s...`);
-        await new Promise(res => setTimeout(res, (i + 1) * 1500));
+        await new Promise((res) => setTimeout(res, (i + 1) * 1500));
         continue;
       }
       throw error;
@@ -55,9 +112,9 @@ const isHardScience = (major: string) => {
 
 // 1. Check Topic Viability
 export const checkTopicViability = async (topic: string): Promise<TopicAnalysis> => {
-  if (!apiKey) throw new Error("API Key missing");
+  
 
-  const model = "gemini-3.8-flash";
+  const model = "gemini-helium";
   const prompt = `Bạn là một Hội đồng khoa học xét duyệt đề tài Thạc sĩ. Hãy phân tích đề tài: "${topic}".
   
   Yêu cầu trả về JSON với các trường sau (Nội dung phải bằng Tiếng Việt 100%):
@@ -67,7 +124,7 @@ export const checkTopicViability = async (topic: string): Promise<TopicAnalysis>
   - novelty: Đánh giá về tính mới và đóng góp của đề tài.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model,
       contents: prompt,
       config: {
@@ -98,8 +155,8 @@ export const checkTopicViability = async (topic: string): Promise<TopicAnalysis>
 
 // 1.5 Analyze Research Trends (Phân tích Xu hướng Nghiên cứu)
 export const analyzeTopicTrends = async (topic: string): Promise<any> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash"; // Hoặc gemini-2.0-flash-exp nếu có
+  
+  const model = "gemini-helium"; // Hoặc gemini-2.0-flash-exp nếu có
 
   const prompt = `Bạn là một chuyên gia phân tích xu hướng nghiên cứu khoa học.
   Đề tài: "${topic}"
@@ -123,26 +180,64 @@ export const analyzeTopicTrends = async (topic: string): Promise<any> => {
     }
   }`;
 
+  const trendSchema = {
+    type: "object",
+    properties: {
+      vietnam: {
+        type: "object",
+        properties: {
+          quantity: { type: "string" },
+          trend: { type: "string" },
+          insight: { type: "string" },
+          suggestions: { type: "array", items: { type: "string" } },
+        },
+        required: ["quantity", "trend", "insight", "suggestions"],
+      },
+      world: {
+        type: "object",
+        properties: {
+          quantity: { type: "string" },
+          trend: { type: "string" },
+          insight: { type: "string" },
+          suggestions: { type: "array", items: { type: "string" } },
+        },
+        required: ["quantity", "trend", "insight", "suggestions"],
+      },
+    },
+    required: ["vietnam", "world"],
+  };
+
   try {
     const response = await generateWithRetry({
       model,
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }], // Kích hoạt Search Grounding        
-      }
+      },
+      fallback_system_instruction:
+        "Bạn đang phân tích ở chế độ tri thức học thuật sẵn có (tạm thời không dùng tìm kiếm web trực tiếp). Hãy phân tích khách quan, sâu sắc bối cảnh Việt Nam và Thế giới cho đề tài được yêu cầu. Không bịa số liệu thống kê cụ thể hay liên kết URL. Chỉ trả về JSON đúng cấu trúc.",
+      fallback_response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: trendSchema,
+      },
     });
 
     let text = response.text || "{}";
     
-    // --- BẮT ĐẦU ĐOẠN MỚI ---
     // Tìm chuỗi JSON nằm giữa dấu ngoặc nhọn đầu tiên và cuối cùng
     const match = text.match(/\{[\s\S]*\}/);
     if (match) {
         text = match[0];
     }
-    // --- KẾT THÚC ĐOẠN MỚI ---
 
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    return {
+      ...parsed,
+      sources: response.sources || [],
+      usedWebSearch: response.usedWebSearch !== false,
+      fallbackReason: response.fallbackReason,
+    };
   } catch (error) {
     console.error("Analyze Trends Error:", error);
     throw error;
@@ -152,8 +247,8 @@ export const analyzeTopicTrends = async (topic: string): Promise<any> => {
 
 // 2. Suggest Topics
 export const suggestResearchTopics = async (major: string, keywords?: string): Promise<string[]> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Đóng vai là một Giáo sư hướng dẫn nghiên cứu khoa học chuyên ngành ${major}. 
   Hãy đề xuất 5 tên đề tài luận văn thạc sĩ mới mẻ, có tính cấp thiết và khả thi.
@@ -161,7 +256,7 @@ export const suggestResearchTopics = async (major: string, keywords?: string): P
   Yêu cầu định dạng: Chỉ trả về một mảng JSON chứa 5 chuỗi tên đề tài (Tiếng Việt).`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model,
       contents: prompt,
       config: {
@@ -234,8 +329,8 @@ export const generateDetailedOutline = async (
   projectType: string,
   language: string = "Tiếng Việt"
 ): Promise<DetailedOutline> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash"; 
+  
+  const model = "gemini-helium"; 
 
   const isHard = isHardScience(major);
   let structurePrompt = "";
@@ -338,8 +433,8 @@ export const generateDetailedOutline = async (
 
 // 3.5 Refine Outline (Chỉnh sửa Đề cương)
 export const refineDetailedOutline = async (currentOutline: DetailedOutline, userFeedback: string): Promise<DetailedOutline> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   // Chuyển outline hiện tại thành chuỗi JSON để gửi lại cho Gemini
   const outlineStr = JSON.stringify(currentOutline);
@@ -376,8 +471,8 @@ export const refineDetailedOutline = async (currentOutline: DetailedOutline, use
 
 // NEW: 3.5.1 Parse Outline From Text (Import Feature)
 export const parseOutlineFromText = async (rawText: string): Promise<DetailedOutline> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Dưới đây là nội dung văn bản của một đề cương nghiên cứu/luận văn (có thể do học viên copy từ file Word):
   
@@ -430,7 +525,7 @@ export interface ResearchEvidence {
 }
 
 export const findResearchEvidence = async (topics: string[]): Promise<ResearchEvidence[]> => {
-  if (!apiKey) throw new Error("API Key missing");
+  
   
   const topicsStr = topics.join(", ");
   const prompt = `Hãy tìm kiếm thông tin học thuật và bằng chứng nghiên cứu cho các khái niệm sau: "${topicsStr}".
@@ -455,7 +550,7 @@ export const findResearchEvidence = async (topics: string[]): Promise<ResearchEv
 
   try {
     const response = await generateWithRetry({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-helium',
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -489,8 +584,8 @@ export interface StyleGuide {
 }
 
 export const analyzePaperStyle = async (sampleText: string): Promise<StyleGuide> => {
-    if (!apiKey) throw new Error("API Key missing");
-    const model = "gemini-3.8-flash";
+    
+    const model = "gemini-helium";
 
     const prompt = `Hãy đóng vai một biên tập viên tạp chí khoa học. Dưới đây là một đoạn văn bản mẫu từ một bài báo đã xuất bản:
 
@@ -537,8 +632,8 @@ export const smartWriteSection = async (
   styleGuide?: StyleGuide, // NEW OPTIONAL PARAM
   outlineContext?: any // <--- THÊM MỚI: Tham số nhận dữ liệu đề cương
   ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   // DETECT CITATION STYLE
   const defaultCitationStyle = getCitationStyle(major);
@@ -636,8 +731,8 @@ export const reviewThesisLogic = async (
   contentMap: Record<string, string>,
   surveyMap?: Record<string, string> // NEW PARAM
 ): Promise<{issues: string[], overall: string}> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   // Chuẩn bị dữ liệu rút gọn để gửi AI (tránh quá tải token)
   // Chỉ lấy 500 ký tự đầu của mỗi mục
@@ -702,8 +797,8 @@ export const fixLogicIssue = async (
   issueDescription: string,
   topic: string
 ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Bạn là một biên tập viên học thuật xuất sắc.
   Đề tài: "${topic}"
@@ -746,8 +841,8 @@ export const generateSlideContent = async (
   contentMap: Record<string, string>,
   slideCount: number = 10 
 ): Promise<SlideItem[]> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   // Summarize content for context - INCREASED LIMIT
   // Increased from 300 to 5000 to ensure AI has enough context
@@ -821,8 +916,8 @@ export const generateSlideContent = async (
 
 // 3.11 PLAGIARISM CHECK (Sơ bộ) - UPDATED WITH RETRY & SAFE RETURN
 export const checkPlagiarism = async (textToCheck: string): Promise<{score: number, matches: string[]}> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Hãy kiểm tra xem đoạn văn bản sau có xuất hiện trên internet không (Check đạo văn sơ bộ).
   Văn bản: "${textToCheck.substring(0, 2000)}" (Cắt ngắn nếu quá dài)
@@ -882,8 +977,8 @@ export const checkPlagiarism = async (textToCheck: string): Promise<{score: numb
 // 3.12 Paraphrase Content (Viết lại câu)
 // Thêm tham số language vào hàm
 export const paraphraseContent = async (text: string, language: string = "Tiếng Việt"): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   // Prompt Phương án B: Elaborate/Expand (Mở rộng ý)
   const prompt = `Bạn là một biên tập viên học thuật chuyên nghiệp. Hãy viết lại (paraphrase) đoạn văn bản sau bằng ngôn ngữ: ${language}.
@@ -913,10 +1008,10 @@ export const paraphraseContent = async (text: string, language: string = "Tiến
 
 // 4. Research Assistant
 export const researchAssistant = async (query: string) => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model,
       contents: query,
       config: { tools: [{ googleSearch: {} }] }
@@ -933,8 +1028,8 @@ export const researchAssistant = async (query: string) => {
 
 // 5. Admission Advice
 export const getAdmissionAdvice = async (profile: string, question: string) => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
   const prompt = `
     Bạn là Trợ lý Nghiên cứu & Học thuật (Academic Research Assistant) của ĐH Sư phạm TP.HCM (HCMUE).
     Người dùng đang hỏi: "${question}"
@@ -964,7 +1059,7 @@ export const getAdmissionAdvice = async (profile: string, question: string) => {
   `;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await generateWithRetry({
       model,
       contents: prompt,
       config: { responseMimeType: "application/json" }
@@ -1002,11 +1097,11 @@ export interface IMRaD_Paper {
 
 // 6.1 Generate Paper Outline from Title/Abstract
 export const generatePaperOutline = async (title: string, abstract: string): Promise<IMRaD_Paper> => {
-    if (!apiKey) throw new Error("API Key missing");
+    
     const prompt = `Tạo dàn ý bài báo IMRaD cho: "${title}". Abstract: "${abstract}". 
     Trả về JSON: introduction, methods, results, discussion, conclusion, references. Các trường khác để trống.`;
     try {
-        const response = await generateWithRetry({ model: 'gemini-3.8-flash', contents: prompt, config: { responseMimeType: "application/json" } });
+        const response = await generateWithRetry({ model: 'gemini-helium', contents: prompt, config: { responseMimeType: "application/json" } });
         const res = JSON.parse(response.text || "{}");
         return { ...res, title, abstract, keywords_vi: "", title_en: "", abstract_en: "", keywords_en: "" };
     } catch (e) { throw e; }
@@ -1015,7 +1110,7 @@ export const generatePaperOutline = async (title: string, abstract: string): Pro
 // 6.2 Convert Thesis to Paper (High Token Usage)
 
 export const convertThesisToPaper = async (thesisData: DetailedOutline, contentMap: Record<string, string>): Promise<IMRaD_Paper> => {
-    if (!apiKey) throw new Error("API Key missing");
+    
     
     const fullContent = Object.entries(contentMap).map(([k, v]) => `${k}: ${v.substring(0, 2000)}`).join("\n");
     // FIX: Safely access objectives using optional chaining
@@ -1038,7 +1133,7 @@ export const convertThesisToPaper = async (thesisData: DetailedOutline, contentM
 
     try {
         const response = await generateWithRetry({
-            model: 'gemini-3.8-flash',
+            model: 'gemini-helium',
             contents: prompt,
             config: { 
                 responseMimeType: "application/json",
@@ -1056,7 +1151,7 @@ export const generateFullPaper = async (
     major: string,
     styleGuide?: StyleGuide
   ): Promise<IMRaD_Paper> => {
-    if (!apiKey) throw new Error("API Key missing");
+    
 
     const styleInstruction = styleGuide ? `STYLE: Tone: ${styleGuide.tone}, Citation: ${styleGuide.citationStyle}` : "";
     
@@ -1084,7 +1179,7 @@ export const generateFullPaper = async (
 
     // Gọi AI lần 1
     const responseContent = await generateWithRetry({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-helium',
         contents: promptContent,
         config: { responseMimeType: "application/json", maxOutputTokens: 8192 }
     });
@@ -1119,7 +1214,7 @@ export const generateFullPaper = async (
 
     // Gọi AI lần 2
     const responseTranslate = await generateWithRetry({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-helium',
         contents: promptTranslate,
         config: { responseMimeType: "application/json" }
     });
@@ -1141,8 +1236,8 @@ export const generateFullPaper = async (
 
 // NEW: Suggest Short Title
 export const suggestShortPaperTitle = async (currentTitle: string): Promise<string> => {
-    if (!apiKey) throw new Error("API Key missing");
-    const model = "gemini-3.8-flash";
+    
+    const model = "gemini-helium";
 
     const prompt = `Hãy rút gọn tên đề tài sau thành một Tiêu đề Bài báo khoa học ngắn gọn, súc tích, hấp dẫn (theo phong cách báo chí học thuật).
     Tên gốc: "${currentTitle}"
@@ -1166,8 +1261,8 @@ export const generateSurveyTable = async (
   sectionTitle: string,
   major: string
 ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Bạn là một chuyên gia phân tích dữ liệu nghiên cứu khoa học chuyên ngành ${major}.
   Đề tài: "${topic}"
@@ -1215,8 +1310,8 @@ export const generateSurveyContent = async (
   major: string,
   language: string = "Tiếng Việt"
 ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Bạn là một chuyên gia thiết kế công cụ nghiên cứu khoa học chuyên ngành ${major}.
   Đề tài: "${topic}"
@@ -1276,8 +1371,8 @@ export const optimizeSurveyQuestionnaire = async (
   currentHtml: string,
   topic: string
 ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Bạn là chuyên gia về phương pháp nghiên cứu định lượng.
   Đề tài nghiên cứu: "${topic}"
@@ -1314,8 +1409,8 @@ export const analyzeSurveyData = async (
   surveyHtml: string, // Bảng hỏi đã có số liệu (HTML)
   contextText?: string // <--- THÊM DÒNG NÀY (Có dấu ? để không bắt buộc)
   ): Promise<string> => {
-  if (!apiKey) throw new Error("API Key missing");
-  const model = "gemini-3.8-flash";
+  
+  const model = "gemini-helium";
 
   const prompt = `Bạn là một chuyên gia đầu ngành về phân tích dữ liệu nghiên cứu khoa học.
   Đề tài: "${topic}"
@@ -1502,12 +1597,9 @@ export const detectAiInDocument = async (
     };
   }
 
-  // Fallback immediately if apiKey is completely absent
-  if (!apiKey) {
-    return detectAiHeuristic(trimmedText);
-  }
 
-  const model = "gemini-3.8-flash";
+
+  const model = "gemini-helium";
 
   // Support full long documents (up to 250,000 characters ~ 80-100 A4 pages)
   const textToAnalyze = trimmedText.length > 250000 
@@ -1613,29 +1705,9 @@ export const humanizeAiSegment = async (
   major?: string,
   style: 'academic' | 'concise' | 'argumentative' = 'academic'
 ): Promise<{ humanizedText: string; improvements: string[] }> => {
-  if (!apiKey) {
-    // Local heuristic rewrite
-    const cleaned = originalText
-      .replace(/trong bối cảnh/gi, 'khi nghiên cứu về')
-      .replace(/đóng vai trò vô cùng quan trọng/gi, 'là yếu tố then chốt')
-      .replace(/đóng vai trò quan trọng/gi, 'tác động trực tiếp')
-      .replace(/không thể phủ nhận rằng/gi, 'thực tế cho thấy')
-      .replace(/nhìn chung,/gi, '')
-      .replace(/tóm lại,/gi, 'kết luận,')
-      .replace(/bên cạnh đó,/gi, 'đồng thời,')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
 
-    return {
-      humanizedText: cleaned,
-      improvements: [
-        "Đã loại bỏ các cụm từ sáo rỗng thường gặp của LLM",
-        "Tăng tính trực tiếp và chuyển đổi giọng văn chủ động"
-      ]
-    };
-  }
 
-  const model = "gemini-3.8-flash";
+  const model = "gemini-helium";
 
   const styleInstruction = style === 'concise'
     ? 'Phong cách: Súc tích, đanh thép, lược bỏ mọi hư từ, tập trung vào trọng tâm lập luận.'

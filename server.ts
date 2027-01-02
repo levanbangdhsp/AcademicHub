@@ -12,64 +12,250 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 app.use(express.json({ limit: '50mb' }));
 
-const apiKey = 
-  process.env.GEMINI_API_KEY || 
-  process.env.API_KEY || 
-  process.env.VITE_GEMINI_API_KEY || 
-  '';
+const DEFAULT_MODEL = 'gemini-helium';
 
-const ai = new GoogleGenAI(apiKey ? { apiKey } : {});
 
-// Helper: Server-side retry
-const generateWithRetry = async (options: any, retries = 3) => {
-  let lastError: any = null;
-  for (let i = 0; i < retries; i++) {
-    try {
-      return await ai.models.generateContent(options);
-    } catch (error: any) {
-      lastError = error;
-      const isRateLimit = 
-        error?.status === 429 || 
-        error?.code === 429 || 
-        error?.message?.includes('429') || 
-        error?.message?.includes('quota') || 
-        error?.message?.includes('RESOURCE_EXHAUSTED');
+const VALID_MODELS = new Set([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+]);
 
-      if (isRateLimit && i < retries - 1) {
-        const delayMs = (i + 1) * 1500;
-        console.warn(`Server Gemini quota limit. Retrying attempt ${i + 1}/${retries} in ${delayMs}ms...`);
-        await new Promise(res => setTimeout(res, delayMs));
-        continue;
-      }
-      throw error;
-    }
+const resolveModel = (requested?: string): string => {
+  if (typeof requested === 'string' && VALID_MODELS.has(requested)) {
+    return requested;
   }
-  throw lastError || new Error("Gemini request failed after retries");
+  return DEFAULT_MODEL;
 };
 
-// Server-side proxy for Gemini API
+const normalizeJsonSchema = (node: any): any => {
+  if (Array.isArray(node)) {
+    return node.map(normalizeJsonSchema);
+  }
+  if (!node || typeof node !== 'object') {
+    return node;
+  }
+  const normalized: Record<string, any> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'type' && typeof value === 'string') {
+      normalized[key] = value.toLowerCase();
+    } else if (key === 'properties' && value && typeof value === 'object') {
+      const props: Record<string, any> = {};
+      for (const [propKey, propVal] of Object.entries(value)) {
+        props[propKey] = normalizeJsonSchema(propVal);
+      }
+      normalized[key] = props;
+    } else {
+      normalized[key] = normalizeJsonSchema(value);
+    }
+  }
+  return normalized;
+};
+
+const normalizeTools = (tools: any): any[] | undefined => {
+  if (!Array.isArray(tools) || tools.length === 0) return undefined;
+  const result: any[] = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue;
+    if (tool.type === 'google_search' || tool.googleSearch !== undefined) {
+      result.push({ type: 'google_search' });
+    } else if (tool.type === 'url_context' || tool.urlContext !== undefined) {
+      result.push({ type: 'url_context' });
+    } else if (tool.type === 'google_maps' || tool.googleMaps !== undefined) {
+      result.push({ type: 'google_maps', ...(tool.googleMaps || {}) });
+    } else if (tool.type === 'function') {
+      result.push(tool);
+    }
+  }
+  return result.length > 0 ? result : undefined;
+};
+
+const extractSources = (steps: any[]): Array<{ url: string; title?: string }> => {
+  const seen = new Set<string>();
+  const sources: Array<{ url: string; title?: string }> = [];
+  for (const step of steps ?? []) {
+    if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') {
+          for (const ann of block.annotations ?? []) {
+            if (ann?.type === 'url_citation' && ann.url && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              sources.push({ url: ann.url, title: ann.title });
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources;
+};
+
+let searchCooldownUntil = 0;
+const SEARCH_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+
+const isQuotaOrRateLimitError = (error: any): boolean => {
+  const status = error?.status ?? error?.code;
+  const message = String(error?.message ?? '');
+  return (
+    status === 429 ||
+    message.includes('429') ||
+    message.includes('quota') ||
+    message.includes('RESOURCE_EXHAUSTED')
+  );
+};
+
+const createInteraction = async (params: any, requestOptions?: { maxRetries?: number }) => {
+  const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+  return await ai.interactions.create(params, requestOptions);
+};
+
+// Server-side Gemini endpoint using the Interactions API
 app.post('/api/gemini/generate', async (req, res) => {
   try {
-    const { model = 'gemini-3.8-flash', contents, config } = req.body;
-    if (!contents) {
-      return res.status(400).json({ success: false, error: 'Contents is required' });
+    const {
+      model,
+      input,
+      contents,
+      system_instruction,
+      tools,
+      response_format,
+      generation_config,
+      config,
+      fallback_response_format,
+      fallback_system_instruction,
+      allow_search_fallback = true,
+    } = req.body ?? {};
+
+    const resolvedInput = input ?? contents;
+    if (!resolvedInput) {
+      return res.status(400).json({ success: false, error: 'Input is required' });
     }
 
-    const response = await generateWithRetry({
-      model,
-      contents,
-      config
-    });
+    const baseParams: Record<string, any> = {
+      model: resolveModel(model),
+      input: resolvedInput,
+      store: false,
+    };
 
-    res.json({
-      success: true,
-      text: response.text || ''
-    });
+    const resolvedSystemInstruction = system_instruction ?? config?.systemInstruction;
+    if (resolvedSystemInstruction) {
+      baseParams.system_instruction = resolvedSystemInstruction;
+    }
+
+    if (generation_config && typeof generation_config === 'object') {
+      baseParams.generation_config = generation_config;
+    }
+
+    const resolvedTools = normalizeTools(tools ?? config?.tools);
+    const usesGoogleSearch = Boolean(
+      resolvedTools?.some((t) => t.type === 'google_search')
+    );
+
+    const runDirectFallback = async (reason: string) => {
+      const fallbackParams: Record<string, any> = {
+        ...baseParams,
+        model: 'gemini-3.5-flash-lite',
+      };
+      if (fallback_system_instruction) {
+        fallbackParams.system_instruction = fallback_system_instruction;
+      }
+      if (fallback_response_format) {
+        fallbackParams.response_format = fallback_response_format;
+      } else if (response_format) {
+        fallbackParams.response_format = response_format;
+      } else if (config?.responseMimeType === 'application/json') {
+        const format: Record<string, any> = {
+          type: 'text',
+          mime_type: 'application/json',
+        };
+        if (config.responseSchema) {
+          format.schema = normalizeJsonSchema(config.responseSchema);
+        }
+        fallbackParams.response_format = format;
+      }
+      delete fallbackParams.generation_config;
+
+      const fallbackInteraction = await createInteraction(fallbackParams);
+      return res.json({
+        success: true,
+        text: fallbackInteraction.output_text ?? '',
+        sources: [],
+        groundingChunks: [],
+        usedWebSearch: false,
+        fallbackReason: reason,
+      });
+    };
+
+    if (usesGoogleSearch && allow_search_fallback && Date.now() < searchCooldownUntil) {
+      return await runDirectFallback('search_quota');
+    }
+
+    const requestParams: Record<string, any> = { ...baseParams };
+    if (resolvedTools) {
+      requestParams.tools = resolvedTools;
+    }
+
+    if (response_format) {
+      requestParams.response_format = response_format;
+    } else if (config?.responseMimeType === 'application/json') {
+      const format: Record<string, any> = {
+        type: 'text',
+        mime_type: 'application/json',
+      };
+      if (config.responseSchema) {
+        format.schema = normalizeJsonSchema(config.responseSchema);
+      }
+      requestParams.response_format = format;
+    }
+
+    try {
+      const interaction = await createInteraction(
+        requestParams,
+        usesGoogleSearch && allow_search_fallback ? { maxRetries: 0 } : undefined
+      );
+      const sources = extractSources(interaction.steps ?? []);
+      const groundingChunks = sources.map((s) => ({
+        web: { uri: s.url, title: s.title || s.url },
+      }));
+
+      res.json({
+        success: true,
+        text: interaction.output_text ?? '',
+        sources,
+        groundingChunks,
+        usedWebSearch: usesGoogleSearch,
+      });
+    } catch (searchError: any) {
+      if (usesGoogleSearch && allow_search_fallback && isQuotaOrRateLimitError(searchError)) {
+        searchCooldownUntil = Date.now() + SEARCH_COOLDOWN_MS;
+        console.warn(
+          'Google Search grounding quota reached (429). Falling back to direct Gemini generation for 15 minutes.'
+        );
+        return await runDirectFallback('search_quota');
+      }
+      throw searchError;
+    }
   } catch (error: any) {
+    const statusCode =
+      typeof error?.status === 'number' && error.status >= 400 && error.status < 600
+        ? error.status
+        : 500;
     console.error('Server Gemini Error:', error?.message || error);
-    res.status(500).json({
+    res.status(statusCode).json({
       success: false,
-      error: error?.message || 'Gemini API Error'
+      error: error?.message || 'Gemini API Error',
     });
   }
 });
@@ -77,7 +263,7 @@ app.post('/api/gemini/generate', async (req, res) => {
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });
   } else {
